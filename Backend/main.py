@@ -327,7 +327,7 @@ def _pool_keeper() -> None:
 
 
 # Bumped whenever backend behaviour changes — lets us confirm what's actually deployed.
-BUILD_TAG = "2026-11-29-https-email"
+BUILD_TAG = "2026-11-29-shorts-safe-captions"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR)))
@@ -1973,7 +1973,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Premium,{font_name},{font_size},{theme['primary']},{theme['accent']},{theme['outline']},{theme['shadow']},-1,0,0,0,100,100,0,0,1,{os.getenv("CAPTION_OUTLINE", "3.4")},{os.getenv("CAPTION_SHADOW", "2.0")},2,70,70,70,1
+Style: Premium,{font_name},{font_size},{theme['primary']},{theme['accent']},{theme['outline']},{theme['shadow']},-1,0,0,0,100,100,0,0,1,{os.getenv("CAPTION_OUTLINE", "3.4")},{os.getenv("CAPTION_SHADOW", "2.0")},2,{os.getenv("CAPTION_MARGIN_LR", "70")},{os.getenv("CAPTION_MARGIN_LR", "70")},{os.getenv("CAPTION_MARGIN_V", "280")},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1984,10 +1984,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     for rel_start, rel_end, text, word_times in raw_items:
         # Preferred: exact per-word timings from the ASR (captions land on the beat).
-        word_times = [
-            w for w in word_times
-            if (seg_start - 1.0) <= w[1] <= (seg_end + 1.0)
-        ]
+        # NOTE: this window must come from THIS segment. It used to reuse `seg_start`
+        # / `seg_end` left over from the loop above (the LAST segment), so every
+        # earlier segment had its word timings thrown away and fell back to a
+        # character-proportional guess -> captions drifting early/late at random.
+        w_lo = clip_start + rel_start - 1.0
+        w_hi = clip_start + rel_end + 1.0
+        word_times = [w for w in word_times if w_lo <= w[1] <= w_hi]
         if len(word_times) >= 2:
             for i in range(0, len(word_times), max_words_per_chunk):
                 group = word_times[i : i + max_words_per_chunk]
@@ -2057,11 +2060,19 @@ def encode_smooth_clip(
     out_video: Path,
     ass_path: Path | None = None,
     font_file: str | None = None,
+    seek: float | None = None,
+    dur: float | None = None,
 ) -> tuple[bool, str]:
     """
     Local smooth-playback encoder:
     Fixes 15s-30s lag/freeze completely by normalizing CFR 30fps, yuv420p,
     H.264 High@L4.1, and async audio resampling from a local downloaded file.
+
+    `seek`/`dur` trim during the decode (frame-accurate). This matters for
+    captions: cutting a stream with `-c copy` lands on the keyframe BEFORE the
+    requested time, so the clip silently starts a random 0-2 s early and every
+    burned caption is then wrong. Re-encoding with `-ss` gives an exact start,
+    which is what the caption timings assume.
     """
     if not FFMPEG_BIN:
         return False, "FFmpeg is not available"
@@ -2070,8 +2081,12 @@ def encode_smooth_clip(
         FFMPEG_BIN,
         "-y",
         "-fflags", "+genpts",
-        "-i", str(raw_video),
     ]
+    if seek is not None:
+        cmd += ["-ss", f"{max(0.0, float(seek)):.3f}"]
+    cmd += ["-i", str(raw_video)]
+    if dur is not None:
+        cmd += ["-t", f"{max(0.2, float(dur)):.3f}"]
     if ass_path and ass_path.exists():
         cmd += ["-vf", build_ass_vf(ass_path, font_file)]
 
@@ -4199,6 +4214,105 @@ def parse_subtitles(raw: str) -> list[dict[str, Any]]:
     return segs
 
 
+
+def detect_speech_windows(
+    src: Path, start: float, end: float, noise_db: float = -32.0, min_silence: float = 0.20
+) -> list[tuple[float, float]]:
+    """Find the exact moments somebody is speaking inside [start, end].
+
+    Returns clip-relative (0 .. end-start) speech windows. ASR timestamps drift by a
+    few tenths of a second; these windows are measured from the real audio, so
+    captions can be snapped onto the true voice onset.
+    """
+    if not FFMPEG_BIN or not src.exists():
+        return []
+    dur = max(1.0, float(end) - float(start))
+    try:
+        res = subprocess.run(
+            [
+                FFMPEG_BIN, "-v", "info", "-nostdin",
+                "-ss", f"{max(0.0, float(start)):.3f}", "-t", f"{dur:.3f}",
+                "-i", str(src), "-vn",
+                "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}",
+                "-f", "null", "-",
+            ],
+            capture_output=True, text=True, timeout=180,
+        )
+    except Exception as exc:
+        print(f"[CAPTION] silencedetect failed: {exc}")
+        return []
+    err = res.stderr or ""
+    sil_starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[\d.]+)", err)]
+    sil_ends = [float(x) for x in re.findall(r"silence_end:\s*(-?[\d.]+)", err)]
+
+    # Complement of the silences = where the voice actually is.
+    windows: list[tuple[float, float]] = []
+    cursor = 0.0
+    for i, s_start in enumerate(sil_starts):
+        s_start = max(0.0, s_start)
+        if s_start - cursor > 0.05:
+            windows.append((cursor, s_start))
+        cursor = sil_ends[i] if i < len(sil_ends) else dur
+    if dur - cursor > 0.05:
+        windows.append((cursor, dur))
+    return [(round(a, 3), round(b, 3)) for a, b in windows if b - a > 0.12]
+
+
+def snap_transcript_to_speech(
+    transcript: list[dict[str, Any]], src: Path, clip_start: float, clip_end: float,
+    tolerance: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Move each caption onto the nearest real speech onset (max `tolerance` seconds).
+
+    Keeps word-level timings internally consistent by shifting the whole segment.
+    """
+    windows = detect_speech_windows(src, clip_start, clip_end)
+    if not windows:
+        print("[CAPTION] no speech windows detected - keeping ASR timings")
+        return transcript
+    onsets = [w[0] for w in windows]
+    print(f"[CAPTION] {len(windows)} speech window(s) detected, first at {windows[0][0]:.2f}s")
+
+    snapped = 0
+    out: list[dict[str, Any]] = []
+    prev_abs_end = -1e9
+    for seg in sorted(transcript, key=lambda s: _safe_float(s.get("start"))):
+        item = dict(seg)
+        abs_start = _safe_float(seg.get("start"))
+        dur = max(0.4, _safe_float(seg.get("duration"), 2.0))
+        if abs_start + dur <= clip_start or abs_start >= clip_end:
+            out.append(item)
+            continue
+        rel = max(0.0, abs_start - clip_start)
+        nearest = min(onsets, key=lambda o: abs(o - rel))
+        delta = 0.0
+        if abs(nearest - rel) <= tolerance and abs(nearest - rel) > 0.02:
+            delta = nearest - rel
+            # never push a cue before the clip start or on top of the previous one
+            if abs_start + delta < clip_start:
+                delta = clip_start - abs_start
+            if abs_start + delta < prev_abs_end + 0.02:
+                delta = max(0.0, prev_abs_end + 0.02 - abs_start)
+            snapped += 1
+        if abs(delta) > 0.001:
+            item["start"] = round(abs_start + delta, 3)
+            words = []
+            for w in seg.get("words") or []:
+                w2 = dict(w)
+                try:
+                    w2["s"] = round(float(w["s"]) + delta, 3)
+                    w2["e"] = round(float(w["e"]) + delta, 3)
+                except Exception:
+                    pass
+                words.append(w2)
+            if words:
+                item["words"] = words
+        out.append(item)
+        prev_abs_end = _safe_float(item.get("start")) + dur
+    print(f"[CAPTION] snapped {snapped}/{len(out)} cue(s) onto the real voice")
+    return out
+
+
 def cut_uploaded_section(
     source_path: Path,
     video_id: str,
@@ -4232,6 +4346,12 @@ def cut_uploaded_section(
         print(f"[CLIP] Serving cached clip: {final_path.name}")
         return final_path, want_cc, None
 
+    if want_cc and transcript and os.getenv("CAPTION_SNAP", "1") != "0":
+        try:
+            transcript = snap_transcript_to_speech(transcript, source_path, start, end)
+        except Exception as exc:
+            print(f"[CAPTION] speech snap skipped: {exc}")
+
     ass_path = CLIPS_DIR / f"{tag}.ass"
     has_ass, used_font_file = (
         build_synced_ass(transcript, start, end, ass_path, theme_key=theme_slug)
@@ -4240,23 +4360,18 @@ def cut_uploaded_section(
     )
 
     _p("Cutting section from your uploaded video...")
-    subprocess.run(
-        [
-            FFMPEG_BIN, "-y",
-            "-ss", f"{max(0.0, start - 0.3):.2f}",
-            "-i", str(source_path),
-            "-t", f"{max(2.0, end - start) + 0.6:.2f}",
-            "-c", "copy",
-            "-avoid_negative_ts", "make_zero",
-            str(raw_path),
-        ],
-        capture_output=True, timeout=150, check=True,
-    )
+    # NO `-c copy` here: a stream copy can only start on a keyframe, which lands
+    # up to a couple of seconds before `start` and throws every caption off.
+    # The single re-encode below trims frame-accurately instead.
+    clip_dur = max(2.0, end - start)
 
     _p(f"Encoding {MAX_HEIGHT}p 30fps" + (" + burning captions" if has_ass else "") + "...")
     caption_note: str | None = None
     if has_ass:
-        ok, _err = encode_smooth_clip(raw_path, final_path, ass_path=ass_path, font_file=used_font_file)
+        ok, _err = encode_smooth_clip(
+            source_path, final_path, ass_path=ass_path, font_file=used_font_file,
+            seek=start, dur=clip_dur,
+        )
         ass_path.unlink(missing_ok=True)
         if ok:
             raw_path.unlink(missing_ok=True)
@@ -4266,7 +4381,7 @@ def cut_uploaded_section(
         ass_path.unlink(missing_ok=True)
 
     plain_path = CLIPS_DIR / f"{tag}.mp4"
-    ok2, err2 = encode_smooth_clip(raw_path, plain_path)
+    ok2, err2 = encode_smooth_clip(source_path, plain_path, seek=start, dur=clip_dur)
     raw_path.unlink(missing_ok=True)
     if not ok2:
         raise RuntimeError(f"Failed encoding uploaded clip: {err2[-200:]}")
